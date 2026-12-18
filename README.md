@@ -47,7 +47,8 @@ hcai auth status
 ```bash
 hcai models list
 hcai models list --type chat
-hcai models list --type image
+hcai models list --type image --details
+hcai models list --type video --details
 hcai models list --type embedding
 hcai models list --type replicate
 hcai models list --type text-to-speech
@@ -58,41 +59,42 @@ hcai models list --type ocr
 hcai models list --type image-utility
 hcai models list --type image-upscaling
 hcai models list --type replicate --output json
-hcai models info google/gemini-3.8-flash --output json
+hcai models info '~openai/gpt-astra-latest' --output json
 hcai models info --replicate resemble-ai/chatterbox-pro --output json
 ```
 
-Regular chat/image/embedding models are fetched from Hack Club AI at runtime. Replicate models are read from Hack Club's open-source allowlist.
+`--details` shows the catalog date and where a rolling alias points. Check the live list before picking a model. Video means the model advertises video output, not that Hack Club exposes the upstream video jobs API. Replicate models come from Hack Club's open-source allowlist.
 
 ## Chat
 
 ```bash
 hcai chat "Write a tiny haiku about ship logs"
-hcai chat --model moonshotai/kimi-k3 --system "Be concise" "Explain pgvector"
-cat prompt.txt | hcai chat --model google/gemini-3.8-flash
+hcai chat --model google/gemini-helium --system "Be concise" "Explain pgvector"
+cat prompt.txt | hcai chat
 hcai chat "Return JSON only" --output json
 hcai responses "Summarize this in one sentence" --system "Be concise"
 ```
 
-Chat defaults to `google/gemini-3.8-flash`.
+`chat` and `responses` use `~openai/gpt-astra-latest`. For reproducible runs, pin a specific snapshot with `--model`. The CLI leaves the model's reasoning enabled and prints the answer by default.
 
-By default, chat requests ask OpenRouter to exclude/disable reasoning where supported, because agents usually want the answer rather than hidden thinking payloads. Reasoning-only endpoints (including `google/gemini-3.8-flash`) reject that and return `Reasoning is mandatory for this endpoint and cannot be disabled`. The CLI handles this for you: it retries with reasoning left on but kept out of the printed output, so those models just work. Pass `--reasoning` when you actually want the thinking tokens:
+Hack Club reserves quota for the maximum possible output before sending a request. `chat`, `responses` and `image` default to 8,192 output tokens rather than reserving the model's whole context. Change that with `--max-tokens`:
 
 ```bash
-hcai chat --model openai/gpt-oss-120b --reasoning "Solve this carefully: ..."
+hcai chat --max-tokens 1024 "Explain how an index works"
 ```
 
 ## Images
 
 ```bash
 hcai image "A small red robot reading under a desk lamp" --aspect-ratio 1:1
-hcai image "A small red robot reading under a desk lamp" --aspect-ratio 1:1 --out robot.png
+hcai image "A small red robot reading under a desk lamp" --aspect-ratio 1:1 --out robot.jpg
+hcai image "Same robot, now closing the book" --reference robot.jpg --size 2K
 hcai image "A cinematic wide shot of Istanbul at dawn" --aspect-ratio 16:9 --output json
 ```
 
-Image generation defaults to `google/gemini-nano-banana-2.1` (Google's newest image model on the proxy). Use `--model google/gemini-3.1-flash-image` or `google/gemini-3.1-flash-lite-image` for cheaper images, or `google/gemini-3-pro-image` for max quality.
+`image` uses `google/gemini-nano-banana-3` at 2K by default. Repeat `--reference` to send multiple local images. To compare models, run the same prompt and references with `--model openai/gpt-5.4-image-2`.
 
-Image generation uses Hack Club AI's image-capable chat models. Hack Club returns base64 data URLs, so the CLI decodes and saves images by default instead of printing a huge string. Without `--out`, files are written to the current directory as `image_001.png`, `image_002.png`, etc. Use `--raw` if you need the original API response.
+Without `--out`, the CLI picks the extension from the response (for example `image_001.jpg`). `--out` sets a filename, it doesn't convert formats. Use `--raw` for the original API response.
 
 ## Embeddings
 
@@ -103,12 +105,11 @@ cat document.txt | hcai embed --model openai/text-embedding-3-large  # override 
 
 ## Speech
 
-Text-to-speech defaults to `minimax/speech-2.8-turbo` (~$0.04/request; use `minimax/speech-02-turbo` for the ~$0.0045 older generation) and saves audio instead of dumping binary or URLs:
+`tts` and `speech synthesize` use `minimax/speech-2.8-hd` (~$0.08/request) and save audio locally:
 
 ```bash
 hcai speech synthesize "Hello from Hack Club AI" --out hello.mp3
-hcai speech synthesize "Cheaper MiniMax voice" --model minimax/speech-02-turbo --out hello.mp3
-hcai tts "Inworld preset voice" --model inworld/tts-1.5-mini --voice Ashley --out hello.mp3
+hcai tts "Inworld preset voice" --model inworld/tts-1.5-max --voice Ashley --out hello.mp3
 hcai tts "Short alias for speech synthesize" --output json
 cat script.txt | hcai speech synthesize --voice Deep_Voice_Man --emotion happy
 ```
@@ -125,7 +126,7 @@ The bare STT model slugs currently need versioned Replicate calls under the hood
 
 ## Music
 
-Music generation defaults to `google/lyria-2` for prompt-only music. For shorter test clips or melody conditioning, `meta/musicgen` is also wrapped.
+`music generate` uses `google/lyria-4` (~$0.10/song). It collects the audio stream and saves an MP3. `--duration` is a prompt hint for Lyria 4. Use `--model meta/musicgen` for short clips or melody conditioning. Replicate models still use the prediction API.
 
 ```bash
 hcai music generate "warm ambient piano loop" --out loop.mp3
@@ -140,8 +141,8 @@ hcai music generate --model minimax/music-1.5 \
 
 ```bash
 hcai replicate list
-hcai replicate info minimax/speech-02-turbo --output json
-hcai replicate run minimax/speech-02-turbo \
+hcai replicate info minimax/speech-2.8-hd --output json
+hcai replicate run minimax/speech-2.8-hd \
   --input '{"text":"Hello from Hack Club AI CLI.","emotion":"happy","voice_id":"Deep_Voice_Man","language_boost":"English","english_normalization":true}' \
   --output json
 ```
@@ -149,7 +150,7 @@ hcai replicate run minimax/speech-02-turbo \
 Download URL outputs directly:
 
 ```bash
-hcai replicate run minimax/speech-02-turbo \
+hcai replicate run minimax/speech-2.8-hd \
   --input '{"text":"Saved audio","voice_id":"Deep_Voice_Man"}' \
   --out speech.mp3
 ```
@@ -198,7 +199,7 @@ Use `api` for endpoints that do not have a wrapper yet:
 
 ```bash
 hcai api /stats --output json
-hcai api /responses -X POST --body '{"model":"google/gemini-3.8-flash","input":"Hello"}' --output json
+hcai api /responses -X POST --body '{"model":"~openai/gpt-astra-latest","input":"Hello","max_output_tokens":1024}' --output json
 ```
 
 ## Notes For Agents
@@ -211,7 +212,7 @@ hcai models list --type text-to-speech --output json
 hcai chat "Short answer only: what is 2+2?" --output json
 ```
 
-Every account gets $3/day of usage. Check spend with `hcai stats`; a 429 usually means you hit the daily cap.
+`hcai stats` shows request and token totals. A 402 can mean there's too little daily quota left for the requested output limit. A 429 can mean rate limiting or the daily cap.
 
 Use `--timeout` for long image or Replicate jobs:
 

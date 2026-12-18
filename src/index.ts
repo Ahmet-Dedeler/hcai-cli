@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
-import { readFileSync, writeFileSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join } from "node:path";
 import {
   VERSION,
   getConfigPath,
@@ -15,6 +15,7 @@ import {
 import { request, requestForm, requestJson } from "./http.js";
 import { dataUrlExtension, downloadUrl, print, readText, writeBinaryDataUrl } from "./io.js";
 import {
+  DEFAULT_MODELS,
   classifyRegularModel,
   fetchEmbeddingModels,
   fetchRegularModels,
@@ -101,15 +102,15 @@ const models = program.command("models").description("List or inspect available 
 
 models
   .command("list", { isDefault: true })
-  .description("List available chat, image, embedding, Replicate, or task-specific models.")
-  .option("-t, --type <type>", "all, chat, image, embedding, replicate, text-to-speech, speech-to-text, music, audio, ocr, image-utility, or image-upscaling.", "all")
-  .option("--details", "Include descriptions and supported parameter counts.")
+  .description("List available models by output type.")
+  .option("-t, --type <type>", "all, chat, image, video, embedding, replicate, text-to-speech, speech-to-text, music, audio, ocr, image-utility, or image-upscaling.", "all")
+  .option("--details", "Include catalog dates, alias targets, descriptions and parameter counts.")
   .action(async (flags: { type: string; details?: boolean }) => {
     const options = getOptions();
     const type = normalizeModelType(flags.type);
     const rows: Array<Record<string, unknown>> = [];
 
-    if (type === "all" || type === "chat" || type === "image") {
+    if (["all", "chat", "image", "video", "music", "audio"].includes(type)) {
       const regular = await fetchRegularModels(options);
       for (const model of regular) {
         const modelType = classifyRegularModel(model);
@@ -142,7 +143,7 @@ models
 models
   .command("info")
   .description("Inspect a regular or Replicate model.")
-  .argument("<model>", "Model ID, e.g. qwen/qwen3-32b or resemble-ai/chatterbox-pro.")
+  .argument("<model>", `Model ID, e.g. ${DEFAULT_MODELS.image} or ${DEFAULT_MODELS.speech}.`)
   .option("--replicate", "Treat the model ID as a Replicate model and query Replicate metadata.")
   .action(async (model: string, flags: { replicate?: boolean }) => {
     const options = getOptions();
@@ -163,13 +164,13 @@ program
   .command("chat")
   .description("Run a chat completion.")
   .argument("[prompt...]", "Prompt text. If omitted, stdin is used.")
-  .option("-m, --model <model>", "Model ID.", "google/gemini-3.8-flash")
+  .option("-m, --model <model>", "Model ID.", DEFAULT_MODELS.chat)
   .option("--message <message>", "Additional user message. Repeatable.", collect, [])
   .option("--system <text>", "System prompt.")
   .option("--file <path>", "Read prompt from a file, or '-' for stdin.")
   .option("--temperature <number>", "Sampling temperature.")
-  .option("--max-tokens <number>", "Maximum output tokens.")
-  .option("--reasoning", "Allow OpenRouter reasoning tokens for models that support thinking.")
+  .option("--max-tokens <number>", "Maximum output tokens, including reasoning.", "8192")
+  .option("--reasoning", "Include reasoning in the provider response when available.")
   .option("--stream", "Stream assistant text as it arrives.")
   .option("--raw", "Print the raw API response instead of extracting assistant text.")
   .action(async (promptParts: string[], flags: Record<string, unknown>) => {
@@ -187,21 +188,17 @@ program
       messages,
       stream: Boolean(flags.stream),
     };
-    if (!flags.reasoning) disableReasoning(body);
+    if (!flags.reasoning) body.reasoning = { exclude: true };
     maybeNumber(body, "temperature", flags.temperature);
     maybeNumber(body, "max_tokens", flags.maxTokens);
 
     if (flags.stream) {
-      const response = await withReasoningRetry(body, (attempt) =>
-        request(options, { method: "POST", path: "/chat/completions", body: attempt }),
-      );
+      const response = await request(options, { method: "POST", path: "/chat/completions", body });
       await streamChatResponse(response, options.output === "json");
       return;
     }
 
-    const data = await withReasoningRetry(body, (attempt) =>
-      requestJson<Record<string, unknown>>(options, { method: "POST", path: "/chat/completions", body: attempt }),
-    );
+    const data = await requestJson<Record<string, unknown>>(options, { method: "POST", path: "/chat/completions", body });
     if (flags.raw || options.output === "json") print(data, options.output);
     else print(extractAssistantText(data), "text");
   });
@@ -210,8 +207,11 @@ program
   .command("image")
   .description("Generate an image through Hack Club AI image-capable chat models.")
   .argument("[prompt...]", "Image prompt. If omitted, stdin is used.")
-  .option("-m, --model <model>", "Image model ID.", "google/gemini-nano-banana-2.1")
+  .option("-m, --model <model>", "Image model ID.", DEFAULT_MODELS.image)
   .option("--file <path>", "Read prompt from a file, or '-' for stdin.")
+  .option("--reference <path>", "Local reference image for editing or consistency. Repeatable.", collect, [])
+  .option("--size <tier>", "Image resolution tier, e.g. 1K, 2K or 4K. Defaults to 2K for Nano Banana 3.")
+  .option("--max-tokens <number>", "Maximum output tokens.", "8192")
   .option("--aspect-ratio <ratio>", "Aspect ratio, e.g. 1:1, 16:9, 9:16.", "1:1")
   .option("--out <path>", "Write the first image to a specific local file.")
   .option("--out-dir <dir>", "Directory for generated image files. Defaults to current directory.", ".")
@@ -220,13 +220,24 @@ program
   .action(async (promptParts: string[], flags: Record<string, unknown>) => {
     const options = getOptions();
     const prompt = await readText(promptParts.join(" ") || undefined, flags.file as string | undefined);
-    const body = {
+    const references = (flags.reference as string[]).map((path) => {
+      const mime = DOCUMENT_MIME_TYPES[extname(path).toLowerCase()];
+      if (!mime?.startsWith("image/")) throw new HcaiError(`Unsupported reference image: ${path}`, 2);
+      const url = `data:${mime};base64,${readFileSync(path).toString("base64")}`;
+      return { type: "image_url", image_url: { url } };
+    });
+    const content = references.length ? [{ type: "text", text: prompt }, ...references] : prompt;
+    const body: Record<string, unknown> = {
       model: flags.model,
-      messages: [{ role: "user", content: prompt }],
+      messages: [{ role: "user", content }],
       modalities: ["image", "text"],
-      image_config: { aspect_ratio: flags.aspectRatio },
+      image_config: {
+        aspect_ratio: flags.aspectRatio,
+        image_size: flags.size || (flags.model === DEFAULT_MODELS.image ? "2K" : undefined),
+      },
       stream: false,
     };
+    maybeNumber(body, "max_tokens", flags.maxTokens);
 
     const data = await requestJson<Record<string, unknown>>(options, { method: "POST", path: "/chat/completions", body });
     if (flags.raw) {
@@ -239,6 +250,7 @@ program
       outDir: String(flags.outDir || "."),
       outPrefix: String(flags.outPrefix || "image"),
     });
+    if (!saved.length) throw new HcaiError("No image returned.", 1, result.content || "Use --raw to inspect the response.");
     print({ content: result.content, saved, count: saved.length }, options.output);
   });
 
@@ -246,7 +258,7 @@ program
   .command("embed")
   .description("Generate embeddings for text.")
   .argument("[text...]", "Text to embed. If omitted, stdin is used.")
-  .option("-m, --model <model>", "Embedding model ID.", "google/gemini-embedding-2")
+  .option("-m, --model <model>", "Embedding model ID.", DEFAULT_MODELS.embedding)
   .option("--file <path>", "Read text from a file, or '-' for stdin.")
   .action(async (textParts: string[], flags: Record<string, unknown>) => {
     const options = { ...getOptions(), output: "json" as const };
@@ -266,7 +278,7 @@ speech
   .alias("generate")
   .description("Generate speech/audio from text.")
   .argument("[text...]", "Text to synthesize. If omitted, stdin is used.")
-  .option("-m, --model <model>", "Text-to-speech Replicate model. speech-2.8-turbo costs ~$0.04/request; use minimax/speech-02-turbo for ~$0.0045.", "minimax/speech-2.8-turbo")
+  .option("-m, --model <model>", "Text-to-speech Replicate model. HD costs ~$0.08/request.", DEFAULT_MODELS.speech)
   .option("--text <text>", "Text to synthesize.")
   .option("--text-file <path>", "Read text from a file, or '-' for stdin.")
   .option("--voice <id>", "Voice ID/name. MiniMax default: Deep_Voice_Man.", "Deep_Voice_Man")
@@ -289,7 +301,7 @@ program
   .command("tts")
   .description("Alias for `hcai speech synthesize`.")
   .argument("[text...]", "Text to synthesize. If omitted, stdin is used.")
-  .option("-m, --model <model>", "Text-to-speech Replicate model. speech-2.8-turbo costs ~$0.04/request; use minimax/speech-02-turbo for ~$0.0045.", "minimax/speech-2.8-turbo")
+  .option("-m, --model <model>", "Text-to-speech Replicate model. HD costs ~$0.08/request.", DEFAULT_MODELS.speech)
   .option("--text <text>", "Text to synthesize.")
   .option("--text-file <path>", "Read text from a file, or '-' for stdin.")
   .option("--voice <id>", "Voice ID/name. MiniMax default: Deep_Voice_Man.", "Deep_Voice_Man")
@@ -307,7 +319,7 @@ speech
   .command("transcribe")
   .description("Transcribe or translate speech from an audio URL or local file.")
   .requiredOption("--audio <url-or-path>", "Audio URL or local audio file path.")
-  .option("-m, --model <model>", "Speech-to-text Replicate model.", "vaibhavs10/incredibly-fast-whisper")
+  .option("-m, --model <model>", "Speech-to-text Replicate model.", DEFAULT_MODELS.transcription)
   .option("--task <task>", "Whisper task: transcribe or translate.", "transcribe")
   .option("--language <language>", "Spoken language hint, or None for auto.", "None")
   .option("--timestamp <mode>", "Whisper timestamp mode, e.g. chunk or word.", "chunk")
@@ -322,7 +334,7 @@ program
   .command("stt")
   .description("Alias for `hcai speech transcribe`.")
   .requiredOption("--audio <url-or-path>", "Audio URL or local audio file path.")
-  .option("-m, --model <model>", "Speech-to-text Replicate model.", "vaibhavs10/incredibly-fast-whisper")
+  .option("-m, --model <model>", "Speech-to-text Replicate model.", DEFAULT_MODELS.transcription)
   .option("--task <task>", "Whisper task: transcribe or translate.", "transcribe")
   .option("--language <language>", "Spoken language hint, or None for auto.", "None")
   .option("--timestamp <mode>", "Whisper timestamp mode, e.g. chunk or word.", "chunk")
@@ -330,26 +342,26 @@ program
   .option("--raw", "Print raw prediction response.")
   .action(runSpeechTranscribe);
 
-const music = program.command("music").description("Music generation tools backed by Hack Club AI Replicate models.");
+const music = program.command("music").description("Generate music with Lyria or a Replicate model.");
 
 music
   .command("generate")
   .description("Generate music from a prompt.")
   .argument("[prompt...]", "Music prompt. If omitted, stdin is used.")
-  .option("-m, --model <model>", "Music Replicate model.", "google/lyria-2")
+  .option("-m, --model <model>", "Music model. Lyria 4 costs ~$0.10/song.", DEFAULT_MODELS.music)
   .option("--prompt <text>", "Music prompt.")
   .option("--prompt-file <path>", "Read prompt from a file, or '-' for stdin.")
   .option("--negative-prompt <text>", "What to avoid. Supported by google/lyria-2.")
   .option("--lyrics <text>", "Lyrics. Required by minimax/music-1.5.")
   .option("--lyrics-file <path>", "Read lyrics from a file, or '-' for stdin.")
-  .option("--duration <seconds>", "Duration in seconds. Supported by meta/musicgen.")
+  .option("--duration <seconds>", "Requested duration (prompt hint for Lyria 4, exact for meta/musicgen).")
   .option("--seed <number>", "Random seed.")
   .option("--input-audio <url-or-path>", "Reference audio URL/path for meta/musicgen melody/continuation.")
   .option("--continuation", "Continue from --input-audio for meta/musicgen.")
   .option("--format <format>", "Output format hint, e.g. mp3 or wav.")
   .option("--input <json>", "Extra model input JSON merged into the generated input.")
   .option("--out <path>", "Save generated audio to this file. Defaults to music_<timestamp>.<ext>.")
-  .option("--raw", "Print raw prediction response without downloading.")
+  .option("--raw", "Print raw stream events or prediction response without saving.")
   .action(runMusicGenerate);
 
 program
@@ -407,12 +419,12 @@ program
   .command("responses")
   .description("Run an OpenAI-style /responses request through Hack Club AI.")
   .argument("[prompt...]", "Prompt text. If omitted, stdin is used.")
-  .option("-m, --model <model>", "Model ID.", "google/gemini-3.8-flash")
+  .option("-m, --model <model>", "Model ID.", DEFAULT_MODELS.chat)
   .option("--system <text>", "System instructions.")
   .option("--file <path>", "Read prompt from a file, or '-' for stdin.")
   .option("--temperature <number>", "Sampling temperature.")
-  .option("--max-tokens <number>", "Maximum output tokens.")
-  .option("--reasoning", "Allow reasoning tokens for models that support thinking.")
+  .option("--max-tokens <number>", "Maximum output tokens, including reasoning.", "8192")
+  .option("--reasoning", "Include reasoning in printed output when available.")
   .option("--stream", "Stream assistant text as it arrives.")
   .option("--raw", "Print the raw API response.")
   .action(async (promptParts: string[], flags: Record<string, unknown>) => {
@@ -424,21 +436,16 @@ program
       stream: Boolean(flags.stream),
     };
     if (typeof flags.system === "string") body.instructions = flags.system;
-    if (!flags.reasoning) disableReasoning(body);
     maybeNumber(body, "temperature", flags.temperature);
     maybeNumber(body, "max_output_tokens", flags.maxTokens);
 
     if (flags.stream) {
-      const response = await withReasoningRetry(body, (attempt) =>
-        request(options, { method: "POST", path: "/responses", body: attempt }),
-      );
+      const response = await request(options, { method: "POST", path: "/responses", body });
       await streamResponsesResponse(response, options.output === "json", Boolean(flags.reasoning));
       return;
     }
 
-    const data = await withReasoningRetry(body, (attempt) =>
-      requestJson<Record<string, unknown>>(options, { method: "POST", path: "/responses", body: attempt }),
-    );
+    const data = await requestJson<Record<string, unknown>>(options, { method: "POST", path: "/responses", body });
     if (flags.raw || options.output === "json") print(data, options.output);
     else print(extractResponsesText(data, Boolean(flags.reasoning)), "text");
   });
@@ -609,6 +616,7 @@ type ModelListType =
   | "all"
   | "chat"
   | "image"
+  | "video"
   | "embedding"
   | "replicate"
   | "text-to-speech"
@@ -621,7 +629,7 @@ type ModelListType =
 
 async function runSpeechSynthesize(textParts: string[], flags: Record<string, unknown>): Promise<void> {
   const options = getOptions();
-  const model = String(flags.model || "minimax/speech-2.8-turbo");
+  const model = String(flags.model);
   const text = await readText(
     (flags.text as string | undefined) || textParts.join(" ") || undefined,
     flags.textFile as string | undefined,
@@ -650,7 +658,7 @@ async function runSpeechSynthesize(textParts: string[], flags: Record<string, un
 
 async function runSpeechTranscribe(flags: Record<string, unknown>): Promise<void> {
   const options = getOptions();
-  const model = versionedReplicateModel(String(flags.model || "vaibhavs10/incredibly-fast-whisper"));
+  const model = String(flags.model);
   const audio = await resolveAudioInput(String(flags.audio));
   const input: Record<string, unknown> =
     model === "nvidia/parakeet-rnnt-1.1b"
@@ -679,11 +687,14 @@ async function runSpeechTranscribe(flags: Record<string, unknown>): Promise<void
 
 async function runMusicGenerate(promptParts: string[], flags: Record<string, unknown>): Promise<void> {
   const options = getOptions();
-  const model = String(flags.model || "google/lyria-2");
+  const model = String(flags.model);
   const prompt = await readText(
     (flags.prompt as string | undefined) || promptParts.join(" ") || undefined,
     flags.promptFile as string | undefined,
   );
+  if (model.startsWith("google/lyria-") && model !== "google/lyria-2") {
+    return runLyria(options, model, prompt, flags);
+  }
   const input: Record<string, unknown> =
     model === "minimax/music-1.5"
       ? await buildMinimaxMusicInput(prompt, flags)
@@ -713,6 +724,8 @@ function normalizeModelType(type: string): ModelListType {
     text: "chat",
     image: "image",
     images: "image",
+    video: "video",
+    videos: "video",
     embedding: "embedding",
     embeddings: "embedding",
     replicate: "replicate",
@@ -737,12 +750,12 @@ function normalizeModelType(type: string): ModelListType {
   throw new HcaiError(
     "Invalid model type.",
     2,
-    "Use one of: all, chat, image, embedding, replicate, text-to-speech, speech-to-text, music, audio, ocr, image-utility, image-upscaling.",
+    "Use one of: all, chat, image, video, embedding, replicate, text-to-speech, speech-to-text, music, audio, ocr, image-utility, image-upscaling.",
   );
 }
 
 function isReplicateCategoryType(type: ModelListType): boolean {
-  return !["all", "chat", "image", "embedding", "replicate"].includes(type);
+  return !["all", "chat", "image", "video", "embedding", "replicate"].includes(type);
 }
 
 function categoryType(category: string): ModelListType | "replicate" {
@@ -765,6 +778,8 @@ function modelRow(model: HackClubModel, type: string, details?: boolean): Record
     modality: model.architecture?.modality || "",
   };
   if (details) {
+    row.created = model.created ? new Date(model.created * 1000).toISOString().slice(0, 10) : "";
+    row.target = model.alias_target?.slug || "";
     row.name = model.name || "";
     row.parameters = model.supported_parameters?.length || 0;
     row.description = model.description || "";
@@ -835,7 +850,7 @@ async function buildMetaMusicGenInput(prompt: string, flags: Record<string, unkn
 async function buildMinimaxMusicInput(prompt: string, flags: Record<string, unknown>): Promise<Record<string, unknown>> {
   const lyrics = await readText(flags.lyrics as string | undefined, flags.lyricsFile as string | undefined).catch(() => "");
   if (!lyrics.trim()) {
-    throw new HcaiError("minimax/music-1.5 requires lyrics.", 2, "Pass --lyrics, --lyrics-file, or use the default google/lyria-2 model for prompt-only music.");
+    throw new HcaiError("minimax/music-1.5 requires lyrics.", 2, "Pass --lyrics, --lyrics-file, or use the default model for prompt-only music.");
   }
   const input: Record<string, unknown> = {
     prompt,
@@ -858,46 +873,52 @@ async function runReplicateModel(model: string, body: Record<string, unknown>): 
   });
 }
 
-/** Ask the provider to skip thinking entirely and keep reasoning out of the response. */
-function disableReasoning(body: Record<string, unknown>): void {
-  body.include_reasoning = false;
-  body.reasoning = { enabled: false, exclude: true };
-}
-
-/**
- * Some models (google/gemini-3.8-flash and other reasoning-only endpoints) reject
- * `reasoning: { enabled: false }` with HTTP 400 "Reasoning is mandatory". Those requests
- * should still work, so fall back automatically instead of making the user pass --reasoning:
- *
- *   1. keep reasoning on but excluded from the response (works on /chat/completions),
- *   2. drop the reasoning field entirely (/responses rejects any reasoning object).
- *
- * Either way the model thinks and we print only the answer.
- */
-async function withReasoningRetry<T>(
-  body: Record<string, unknown>,
-  send: (attempt: Record<string, unknown>) => Promise<T>,
-): Promise<T> {
-  const { reasoning: _dropped, ...withoutReasoning } = body;
-  const fallbacks = [{ ...body, reasoning: { exclude: true } }, { ...withoutReasoning }];
-
-  let attempt = body;
-  for (const fallback of [...fallbacks, null]) {
-    try {
-      return await send(attempt);
-    } catch (error) {
-      const reasoning = body.reasoning as { enabled?: boolean } | undefined;
-      if (!fallback || reasoning?.enabled !== false || !isReasoningMandatoryError(error)) throw error;
-      attempt = fallback;
-    }
+async function runLyria(
+  options: GlobalOptions,
+  model: string,
+  prompt: string,
+  flags: Record<string, unknown>,
+): Promise<void> {
+  if (flags.inputAudio || flags.continuation || (flags.format && flags.format !== "mp3")) {
+    throw new HcaiError("Lyria chat output is MP3. For melody conditioning or other formats, use --model meta/musicgen.", 2);
   }
-
-  throw new HcaiError("Unreachable reasoning retry state.", 1);
-}
-
-function isReasoningMandatoryError(error: unknown): boolean {
-  if (!(error instanceof HcaiError)) return false;
-  return /reasoning is (mandatory|required)|reasoning cannot be disabled/i.test(error.message);
+  const parts = [prompt];
+  if (flags.negativePrompt) parts.push(`Avoid: ${flags.negativePrompt}`);
+  if (flags.duration) parts.push(`Duration: ${flags.duration} seconds.`);
+  if (flags.lyrics || flags.lyricsFile) {
+    parts.push(`Lyrics:\n${await readText(flags.lyrics as string, flags.lyricsFile as string)}`);
+  }
+  const extra = await resolveJsonMaybe(flags.input as string | undefined, undefined) ?? {};
+  if (typeof extra !== "object" || Array.isArray(extra)) throw new HcaiError("--input must be a JSON object.", 2);
+  const body: Record<string, unknown> = {
+    ...extra,
+    model,
+    messages: [{ role: "user", content: parts.join("\n") }],
+    modalities: ["audio", "text"],
+    stream: true,
+  };
+  maybeNumber(body, "seed", flags.seed);
+  const response = await request(options, { method: "POST", path: "/chat/completions", body });
+  // SSE events span network reads. Each audio delta is separately base64-padded.
+  const events = (await response.text()).split("\n")
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trim()).filter(Boolean);
+  if (events.pop() !== "[DONE]") throw new HcaiError("Incomplete music stream. No file saved.", 1);
+  const chunks = events.map((line) => JSON.parse(line) as Record<string, unknown>);
+  if (flags.raw) return print(chunks, options.output);
+  const audio: Buffer[] = [];
+  for (const chunk of chunks) {
+    if (chunk.error || stringAt(chunk, "choices.0.finish_reason") === "error") {
+      throw new HcaiError(stringAt(chunk, "error.message") || "Music generation failed.", 1);
+    }
+    const data = stringAt(chunk, "choices.0.delta.audio.data");
+    if (data) audio.push(Buffer.from(data, "base64"));
+  }
+  if (!audio.length) throw new HcaiError("Music stream returned no audio.", 1);
+  const out = String(flags.out || defaultOutputPath("music", "mp3"));
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(out, Buffer.concat(audio));
+  print({ id: chunks[0]?.id, model, status: "succeeded", saved: out }, options.output);
 }
 
 function versionedReplicateModel(model: string): string {
@@ -1137,7 +1158,7 @@ async function resolveOcrBody(flags: Record<string, unknown>): Promise<Record<st
   return body;
 }
 
-const OCR_MIME_TYPES: Record<string, string> = {
+const DOCUMENT_MIME_TYPES: Record<string, string> = {
   ".pdf": "application/pdf",
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -1149,9 +1170,9 @@ const OCR_MIME_TYPES: Record<string, string> = {
 
 /** Turn a local file into an OCR document. Images go as image_url, everything else as document_url. */
 function localOcrDocument(path: string): Record<string, string> {
-  const mime = OCR_MIME_TYPES[extname(path).toLowerCase()];
+  const mime = DOCUMENT_MIME_TYPES[extname(path).toLowerCase()];
   if (!mime) {
-    throw new HcaiError(`Unsupported OCR file type: ${path}`, 2, `Use one of: ${Object.keys(OCR_MIME_TYPES).join(", ")}.`);
+    throw new HcaiError(`Unsupported OCR file type: ${path}`, 2, `Use one of: ${Object.keys(DOCUMENT_MIME_TYPES).join(", ")}.`);
   }
   const dataUri = `data:${mime};base64,${readFileSync(path).toString("base64")}`;
   return mime.startsWith("image/")

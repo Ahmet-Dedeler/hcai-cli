@@ -127,13 +127,15 @@ async function throwApiError(response: Response, url: string): Promise<never> {
   const hint =
     response.status === 401
       ? "Check your Hack Club AI API key: hcai auth status"
-      : response.status === 403
-        ? "For Replicate, this can mean the model is not allowlisted or Replicate is not enabled for your account."
-        : response.status === 429
-          ? "Rate limit or daily spend limit hit. Check `hcai stats`, retry later, or reduce concurrency."
-          : response.status === 503 || response.status === 529
-            ? "Upstream is overloaded or unavailable. Retry in a bit."
-            : undefined;
+      : response.status === 402
+        ? "Insufficient quota. For chat, responses or image, try a smaller --max-tokens or wait for the daily reset."
+        : response.status === 403
+          ? "For Replicate, this can mean the model is not allowlisted or Replicate is not enabled for your account."
+          : response.status === 429
+            ? "Rate limit or daily spend limit hit. Retry later or reduce concurrency."
+            : response.status === 503 || response.status === 529
+              ? "Upstream is overloaded or unavailable. Retry in a bit."
+              : undefined;
 
   throw new HcaiError(`HTTP ${response.status} from ${url}: ${message || response.statusText}`, response.status === 401 ? 3 : 1, hint);
 }

@@ -21,6 +21,8 @@ export type ChatMessage = {
 
 export type HackClubModel = {
   id: string;
+  created?: number;
+  alias_target?: { slug: string };
   name?: string;
   description?: string;
   context_length?: number;

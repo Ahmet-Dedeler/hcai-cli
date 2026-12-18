@@ -2,6 +2,15 @@ import { USER_AGENT } from "./config.js";
 import { requestJson } from "./http.js";
 import type { GlobalOptions, HackClubModel, ModelsResponse, ReplicateCategory } from "./types.js";
 
+export const DEFAULT_MODELS = {
+  chat: "~openai/gpt-astra-latest",
+  image: "google/gemini-nano-banana-3",
+  speech: "minimax/speech-2.8-hd",
+  transcription: "vaibhavs10/incredibly-fast-whisper",
+  music: "google/lyria-4",
+  embedding: "google/gemini-embedding-2",
+};
+
 const REPLICATE_ALLOWLIST_URL =
   "https://raw.githubusercontent.com/hackclub/ai/main/src/config/replicate-models.ts";
 
@@ -111,11 +120,11 @@ export async function fetchReplicateCategories(): Promise<ReplicateCategory[]> {
   }
 }
 
-export function classifyRegularModel(model: HackClubModel): "image" | "chat" {
-  const modality = model.architecture?.modality || "";
+export function classifyRegularModel(model: HackClubModel): "image" | "video" | "music" | "audio" | "chat" {
   const outputs = model.architecture?.output_modalities || [];
-  if (modality.includes("image") && outputs.includes("image")) return "image";
+  if (outputs.includes("video")) return "video";
   if (outputs.includes("image")) return "image";
+  if (outputs.includes("audio")) return model.id.startsWith("google/lyria-") ? "music" : "audio";
   return "chat";
 }
 

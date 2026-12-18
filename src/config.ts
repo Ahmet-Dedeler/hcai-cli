@@ -5,7 +5,7 @@ import type { ConfigFile, GlobalOptions } from "./types.js";
 import { HcaiError } from "./types.js";
 
 /** CLI version, shared by --version and the User-Agent header. */
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 export const USER_AGENT = `hcai-cli/${VERSION}`;
 
 export const DEFAULT_BASE_URL = "https://ai.hackclub.com/proxy/v1";

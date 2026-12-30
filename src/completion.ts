@@ -16,7 +16,7 @@ export function completionScript(program: Command, shell: "bash" | "zsh"): strin
   for (const command of program.commands) {
     if (command.commands.length) {
       const names = command.commands.map((child) => child.name());
-      groups.push(`    2:${words([command.name()])}:*) choices=(${words(names)}) ;;`);
+      groups.push(`    :2:${words([command.name()])}:*) choices=(${words(names)}) ;;`);
     }
     for (const item of [command, ...command.commands]) {
       const model = item.options.find((option) => option.long === "--model")?.defaultValue;
@@ -24,17 +24,36 @@ export function completionScript(program: Command, shell: "bash" | "zsh"): strin
     }
   }
 
+  const valueOptions = program.options
+    .filter((option) => option.required)
+    .flatMap((option) => [option.short, option.long])
+    .filter((flag): flag is string => !!flag);
   const bash = shell === "bash";
   return `_hcai() {
   local -a choices
-  ${bash
-    ? 'local pos=$COMP_CWORD first="${COMP_WORDS[1]}" prev="${COMP_WORDS[COMP_CWORD-1]}"'
-    : 'local pos=$((CURRENT-1)) first="${words[2]}" prev="${words[CURRENT-1]}"'}
-  case "$pos:$first:$prev" in
-    1:*) choices=(${words(commands)}) ;;
-    2:completion:*) choices=(bash zsh) ;;
+  local pos=1 first="" second="" pending="" token
+  for token in "${bash ? '${COMP_WORDS[@]:1:COMP_CWORD-1}' : '${words[@]:1:$((CURRENT-2))}'}"; do
+    if [[ -n $pending ]]; then
+      pending=""
+      continue
+    fi
+    case "$token" in
+      --) return 1 ;;
+      -m|--model) pending=model ;;
+      ${valueOptions.map((flag) => words([flag])).join("|")}) pending=value ;;
+      -*) continue ;;
+      *)
+        if [[ $pos == 1 ]]; then first=$token; fi
+        if [[ $pos == 2 ]]; then second=$token; fi
+        pos=$((pos+1))
+        ;;
+    esac
+  done
+  case "$pending:$pos:$first:$second" in
+    :1:*) choices=(${words(commands)}) ;;
+    :2:completion:*) choices=(bash zsh) ;;
 ${groups.join("\n")}
-    *:*:-m|*:*:--model|3:models:info) choices=(${words([...models])}) ;;
+    model:*|:3:models:info) choices=(${words([...models])}) ;;
     *) return 1 ;;
   esac
 ${bash ? `  local choice

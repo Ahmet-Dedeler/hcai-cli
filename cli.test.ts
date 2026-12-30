@@ -28,6 +28,22 @@ test("completion prints sourceable scripts with local commands and model IDs", a
   await assert.rejects(complete("unknown"), { code: 1, stdout: "" });
 });
 
+test("model completion skips options before the positional ID", { skip: process.platform === "win32" }, async () => {
+  const { stdout } = await exec(process.execPath, ["dist/index.js", "completion", "bash"]);
+  for (const args of [
+    ["models", "info", "--replicate", "mini"],
+    ["--output", "json", "models", "info", "--replicate", "mini"],
+    ["models", "info", "--verbose", "--output=json", "mini"],
+  ]) {
+    const result = await exec("bash", ["-c", `${stdout}
+COMP_WORDS=(hcai "$@")
+COMP_CWORD=$#
+_hcai
+printf '%s' "\${COMPREPLY[0]}"`, "bash", ...args]);
+    assert.equal(result.stdout, DEFAULT_MODELS.speech);
+  }
+});
+
 test("media generation through the installed CLI", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "hcai-test-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

@@ -24,6 +24,23 @@ npm link
 
 `npm link` makes `hcai` available globally on this machine.
 
+## Shell completion
+
+Source the script for your shell in the current session:
+
+```bash
+# Bash
+source <(hcai completion bash)
+
+# Zsh (after compinit)
+source <(hcai completion zsh)
+```
+
+`hcai completion` uses the shell named by `$SHELL` (Bash if unset).
+Try Tab after `hcai `, `hcai speech `, `hcai models info ` or `hcai chat -m `.
+Model suggestions come from the CLI's built-in defaults, not a live list.
+Generating and using the scripts requires no API key or network access.
+
 ## Auth
 
 The CLI checks credentials in this order:

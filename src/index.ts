@@ -2,6 +2,7 @@
 import { Command } from "commander";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
+import { completionScript } from "./completion.js";
 import {
   VERSION,
   getConfigPath,
@@ -600,6 +601,15 @@ program
       auth: flags.auth !== false,
     });
     print(data, options.output);
+  });
+
+program
+  .command("completion")
+  .description("Print a Bash or Zsh completion script.")
+  .argument("[shell]", "bash or zsh", basename(process.env.SHELL || "bash"))
+  .action((shell: string) => {
+    if (shell !== "bash" && shell !== "zsh") throw new HcaiError("Expected bash or zsh.", 1);
+    process.stdout.write(completionScript(program, shell));
   });
 
 program.parseAsync(process.argv).catch((error: unknown) => {

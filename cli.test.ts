@@ -6,8 +6,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import { DEFAULT_MODELS } from "./src/models.js";
 
 const exec = promisify(execFile);
+
+test("completion prints sourceable scripts with local commands and model IDs", async () => {
+  const complete = (...args: string[]) => exec(process.execPath, ["dist/index.js", "completion", ...args], {
+    env: { ...process.env, SHELL: "/bin/zsh" },
+  });
+  const bash = await complete("bash");
+  const zsh = await complete("zsh");
+  assert.match(bash.stdout, /complete .* -F _hcai hcai/);
+  assert.match(zsh.stdout, /compdef _hcai hcai/);
+  assert.equal((await complete()).stdout, zsh.stdout);
+  for (const { stdout, stderr } of [bash, zsh]) {
+    assert.equal(stderr, "");
+    assert.match(stdout, /\bchat\b/);
+    assert.match(stdout, /\bsynthesize\b/);
+    for (const id of Object.values(DEFAULT_MODELS)) assert.ok(stdout.includes(id));
+  }
+  await assert.rejects(complete("unknown"), { code: 1, stdout: "" });
+});
 
 test("media generation through the installed CLI", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "hcai-test-"));
